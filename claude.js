@@ -1,4 +1,4 @@
-// Ask Leo — server-side proxy for the Anthropic API
+// Ask Leo — server-side proxy for the Anthropic API 
 // Deploy as a Vercel serverless function at:  /api/claude
 // File location in your Vercel project:        api/claude.js
 //
