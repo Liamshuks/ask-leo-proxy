@@ -57,7 +57,33 @@ export default {
     if (!prompt || typeof prompt !== "string") {
       return reply(400, { error: { type: "bad_request", message: "Body must be { prompt: string }." } }, headers);
     }
+    // B2 (owner-approved 2026-12-10): reject, never truncate. A prompt this
+    // app can legitimately build tops out well under this — see the sizing
+    // note in claude/proxy-protection-findings-and-intended-diff-2026-12-09.md
+    // and its 2026-12-10 follow-up. Set generously above that so normal
+    // lessons and long Ask Leo chats are never affected; this is a ceiling
+    // against misuse, not a working limit.
+    const MAX_PROMPT_CHARS = 60000;
+    if (prompt.length > MAX_PROMPT_CHARS) {
+      return reply(400, { error: { type: "prompt_too_large", message: `Prompt exceeds the ${MAX_PROMPT_CHARS}-character limit.` } }, headers);
+    }
     const intent = (body && body.intent) || "untagged";
+    // B2: only intents the app actually sends may reach the Anthropic call.
+    // Confirmed by grep across App.jsx (2026-12-10) -- 24 distinct strings,
+    // plus blueprint_retry, which the app does not currently send but which
+    // this worker's own MAX_TOKENS_BY_INTENT table already names, so it is
+    // kept here rather than silently dropped.
+    const ALLOWED_INTENTS = new Set([
+      "ask_leo_check", "ask_leo_explain", "ask_leo_question", "ask_leo_reply",
+      "australia_ask", "blueprint", "blueprint_retry", "chat_reply", "diary_feedback",
+      "diary_resources", "dictionary", "educational_review", "grammar_section",
+      "heard_explain", "lesson_summary", "own_word_reply", "section_retry",
+      "skill_section", "speaking_reply", "student_and_needs", "thesaurus",
+      "vocab_card", "vocab_gloss", "vocab_review", "warmup_free_response",
+    ]);
+    if (!ALLOWED_INTENTS.has(intent)) {
+      return reply(400, { error: { type: "intent_not_allowed", message: "Unrecognised intent." } }, headers);
+    }
     const MAX_TOKENS_DEFAULT = 8000;
     const MAX_TOKENS_BY_INTENT = { blueprint: 16000, blueprint_retry: 16000 };
     const maxTokens = MAX_TOKENS_BY_INTENT[intent] || MAX_TOKENS_DEFAULT;
