@@ -20,7 +20,7 @@ function corsHeaders(origin) {
   return {
     "Access-Control-Allow-Origin": origin,
     "Access-Control-Allow-Methods": "POST, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type, x-lesson-id",
+    "Access-Control-Allow-Headers": "Content-Type, x-lesson-id, Authorization",
     "Vary": "Origin",
   };
 }
