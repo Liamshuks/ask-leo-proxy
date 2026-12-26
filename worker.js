@@ -25,6 +25,126 @@ function corsHeaders(origin) {
   };
 }
 
+// B4 step b (design, log-only build — 26 Dec 2026): verifies the learner's
+// Supabase access token. ENFORCE_AUTH is a Worker var ("true"/anything
+// else); when not "true", every outcome is only logged, never blocks the
+// request. See claude/findings-worker-vars-and-final-diff-2026-12-26.md and
+// claude/approval-worker-token-log-only-build-2026-12-26.md (owner approval,
+// 26 Dec 2026) for the full design and the two required amendments below.
+const CLOCK_SKEW_MS = 60 * 1000; // PROPOSAL, v2 Q1f
+let _jwksCache = null; // { keys, fetchedAt }
+const JWKS_CACHE_MS = 30 * 60 * 1000;
+let _lastForcedRefetch = 0;
+const FORCED_REFETCH_MIN_GAP_MS = 60 * 1000; // PROPOSAL, v2 Q3
+let _lastFailedFetchNoCache = 0;
+// Owner-required amendment (2), 26 Dec: after a failed fetch with no cached
+// keys held at all, do not retry for this long — every request would
+// otherwise retry (and wait out the timeout) during an outage.
+const FAILED_FETCH_NO_CACHE_COOLDOWN_MS = 60 * 1000;
+// Owner-required amendment (1), 26 Dec: the key fetch must never hold up a
+// learner's AI call in log-only mode. A timeout counts as a failed fetch,
+// same as any other fetch failure.
+const JWKS_FETCH_TIMEOUT_MS = 2000;
+
+function base64urlDecode(s) {
+  s = s.replace(/-/g, "+").replace(/_/g, "/");
+  while (s.length % 4) s += "=";
+  return Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+}
+
+async function fetchJwksFresh(env) {
+  const controller = new AbortController();
+  const t = setTimeout(() => controller.abort(), JWKS_FETCH_TIMEOUT_MS);
+  try {
+    const res = await fetch(`${env.SUPABASE_URL}/auth/v1/.well-known/jwks.json`, { signal: controller.signal });
+    if (!res.ok) throw new Error("jwks_fetch_failed");
+    const { keys } = await res.json();
+    return keys;
+  } finally {
+    clearTimeout(t);
+  }
+}
+
+async function getJwks(env) {
+  const now = Date.now();
+  if (_jwksCache && now - _jwksCache.fetchedAt < JWKS_CACHE_MS) return _jwksCache.keys;
+  if (!_jwksCache && now - _lastFailedFetchNoCache < FAILED_FETCH_NO_CACHE_COOLDOWN_MS) {
+    throw new Error("jwks_fetch_cooldown");
+  }
+  try {
+    const keys = await fetchJwksFresh(env);
+    _jwksCache = { keys, fetchedAt: now };
+    return keys;
+  } catch (e) {
+    if (_jwksCache) return _jwksCache.keys; // stale-but-held beats none
+    _lastFailedFetchNoCache = now;
+    throw e;
+  }
+}
+
+async function getJwksAllowingForceRefetch(env, kid) {
+  let keys = await getJwks(env);
+  if (keys.find((k) => k.kid === kid)) return keys;
+  const now = Date.now();
+  if (now - _lastForcedRefetch < FORCED_REFETCH_MIN_GAP_MS) return keys; // rate-limited — serve stale
+  _lastForcedRefetch = now;
+  try {
+    const freshKeys = await fetchJwksFresh(env);
+    _jwksCache = { keys: freshKeys, fetchedAt: now }; // only replace cache on success
+    return freshKeys;
+  } catch {
+    return keys; // keep serving what we already had
+  }
+}
+
+async function verifyToken(request, env) {
+  // Checked first: a missing var fails every token the same way, so it
+  // must not be mistaken for a token-side problem in the logs.
+  if (!env.SUPABASE_URL) return { ok: false, reason: "config_missing", alg: null };
+
+  const header = request.headers.get("Authorization") || "";
+  const match = header.match(/^Bearer\s+(.+)$/i);
+  if (!match) return { ok: false, reason: "missing", alg: null };
+  const [headerB64, payloadB64, sigB64] = match[1].split(".");
+  if (!headerB64 || !payloadB64 || !sigB64) return { ok: false, reason: "malformed", alg: null };
+  let header_, payload;
+  try {
+    header_ = JSON.parse(new TextDecoder().decode(base64urlDecode(headerB64)));
+    payload = JSON.parse(new TextDecoder().decode(base64urlDecode(payloadB64)));
+  } catch { return { ok: false, reason: "malformed", alg: null }; }
+
+  // Require exactly ES256; split out HS256 as legacy_token (old-key tokens,
+  // counted separately from garbage) — still rejected either way, never
+  // accepted.
+  if (header_.alg !== "ES256") {
+    return { ok: false, reason: header_.alg === "HS256" ? "legacy_token" : "bad_alg", alg: header_.alg || null };
+  }
+
+  if (typeof header_.kid !== "string" || !header_.kid) return { ok: false, reason: "missing_kid", alg: header_.alg };
+
+  if (!payload.exp || payload.exp * 1000 < Date.now() - CLOCK_SKEW_MS) return { ok: false, reason: "expired", alg: header_.alg };
+  if (payload.nbf && payload.nbf * 1000 > Date.now() + CLOCK_SKEW_MS) return { ok: false, reason: "not_yet_valid", alg: header_.alg };
+  if (payload.iss !== `${env.SUPABASE_URL}/auth/v1`) return { ok: false, reason: "bad_iss", alg: header_.alg };
+  if (payload.aud !== "authenticated") return { ok: false, reason: "bad_aud", alg: header_.alg };
+  if (payload.role !== "authenticated") return { ok: false, reason: "bad_role", alg: header_.alg };
+
+  let keys;
+  try { keys = await getJwksAllowingForceRefetch(env, header_.kid); }
+  catch { return { ok: false, reason: "jwks_unavailable", alg: header_.alg }; }
+  const jwk = keys.find((k) => k.kid === header_.kid);
+  if (!jwk) return { ok: false, reason: "unknown_kid", alg: header_.alg };
+  try {
+    const key = await crypto.subtle.importKey("jwk", jwk, { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"]);
+    const ok = await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, key,
+      base64urlDecode(sigB64), new TextEncoder().encode(`${headerB64}.${payloadB64}`));
+    if (!ok) return { ok: false, reason: "bad_signature", alg: header_.alg };
+  } catch { return { ok: false, reason: "verify_error", alg: header_.alg }; }
+
+  if (typeof payload.sub !== "string" || !payload.sub) return { ok: false, reason: "missing_sub", alg: header_.alg };
+
+  return { ok: true, sub: payload.sub, alg: header_.alg };
+}
+
 function reply(status, body, headers) {
   if (body === undefined) return new Response(null, { status, headers });
   return new Response(JSON.stringify(body), {
@@ -46,6 +166,20 @@ export default {
     if (request.method === "OPTIONS") return reply(200, undefined, headers);
     if (request.method !== "POST") {
       return reply(405, { error: { type: "method_not_allowed", message: "Use POST." } }, headers);
+    }
+    const verification = await verifyToken(request, env).catch((e) => ({ ok: false, reason: "error", alg: null, error: String(e) }));
+    console.log(JSON.stringify({
+      type: "auth_check",
+      ok: verification.ok,
+      reason: verification.reason || null,
+      alg: verification.alg || null,
+      enforce: env.ENFORCE_AUTH === "true",
+    }));
+    // jwks_unavailable is excepted from enforcement — NOT a decided rule;
+    // has no effect in log-only mode either way (ENFORCE_AUTH is "false").
+    // The owner decides this carve-out before enforcing is ever turned on.
+    if (env.ENFORCE_AUTH === "true" && !verification.ok && verification.reason !== "jwks_unavailable") {
+      return reply(401, { error: { type: "unauthorized", message: "Sign-in required." } }, headers);
     }
     const apiKey = env.ANTHROPIC_API_KEY;
     if (!apiKey) {

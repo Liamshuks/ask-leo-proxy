@@ -2,5 +2,9 @@
   "name": "ask-leo-proxy",
   "main": "worker.js",
   "compatibility_date": "2025-06-01",
-  "observability": { "enabled": true }
+  "observability": { "enabled": true },
+  "vars": {
+    "SUPABASE_URL": "https://cthinyrynytjdnvgquxp.supabase.co",
+    "ENFORCE_AUTH": "false"
+  }
 }
