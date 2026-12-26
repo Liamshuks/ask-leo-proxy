@@ -36,11 +36,12 @@ let _jwksCache = null; // { keys, fetchedAt }
 const JWKS_CACHE_MS = 30 * 60 * 1000;
 let _lastForcedRefetch = 0;
 const FORCED_REFETCH_MIN_GAP_MS = 60 * 1000; // PROPOSAL, v2 Q3
-let _lastFailedFetchNoCache = 0;
-// Owner-required amendment (2), 26 Dec: after a failed fetch with no cached
-// keys held at all, do not retry for this long — every request would
-// otherwise retry (and wait out the timeout) during an outage.
-const FAILED_FETCH_NO_CACHE_COOLDOWN_MS = 60 * 1000;
+let _lastFailedFetch = 0;
+// Owner-approved 26 Dec (extends amendment 2): after any failed key fetch,
+// with or without saved keys, make no key fetch of any kind for this long —
+// every request would otherwise retry (and wait out the timeout) during an
+// outage.
+const FAILED_FETCH_COOLDOWN_MS = 60 * 1000;
 // Owner-required amendment (1), 26 Dec: the key fetch must never hold up a
 // learner's AI call in log-only mode. A timeout counts as a failed fetch,
 // same as any other fetch failure.
@@ -53,6 +54,8 @@ function base64urlDecode(s) {
 }
 
 async function fetchJwksFresh(env) {
+  // Every key fetch goes through here, so this one check covers them all.
+  if (Date.now() - _lastFailedFetch < FAILED_FETCH_COOLDOWN_MS) throw new Error("jwks_fetch_cooldown");
   const controller = new AbortController();
   const t = setTimeout(() => controller.abort(), JWKS_FETCH_TIMEOUT_MS);
   try {
@@ -60,6 +63,9 @@ async function fetchJwksFresh(env) {
     if (!res.ok) throw new Error("jwks_fetch_failed");
     const { keys } = await res.json();
     return keys;
+  } catch (e) {
+    _lastFailedFetch = Date.now();
+    throw e;
   } finally {
     clearTimeout(t);
   }
@@ -68,16 +74,12 @@ async function fetchJwksFresh(env) {
 async function getJwks(env) {
   const now = Date.now();
   if (_jwksCache && now - _jwksCache.fetchedAt < JWKS_CACHE_MS) return _jwksCache.keys;
-  if (!_jwksCache && now - _lastFailedFetchNoCache < FAILED_FETCH_NO_CACHE_COOLDOWN_MS) {
-    throw new Error("jwks_fetch_cooldown");
-  }
   try {
     const keys = await fetchJwksFresh(env);
     _jwksCache = { keys, fetchedAt: now };
     return keys;
   } catch (e) {
     if (_jwksCache) return _jwksCache.keys; // stale-but-held beats none
-    _lastFailedFetchNoCache = now;
     throw e;
   }
 }
@@ -86,6 +88,7 @@ async function getJwksAllowingForceRefetch(env, kid) {
   let keys = await getJwks(env);
   if (keys.find((k) => k.kid === kid)) return keys;
   const now = Date.now();
+  if (now - _lastFailedFetch < FAILED_FETCH_COOLDOWN_MS) return keys; // paused — don't use up the forced re-fetch
   if (now - _lastForcedRefetch < FORCED_REFETCH_MIN_GAP_MS) return keys; // rate-limited — serve stale
   _lastForcedRefetch = now;
   try {
