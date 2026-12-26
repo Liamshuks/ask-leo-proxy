@@ -5,7 +5,12 @@
   "observability": { "enabled": true },
   "vars": {
     "SUPABASE_URL": "https://cthinyrynytjdnvgquxp.supabase.co",
-    "ENFORCE_AUTH": "false"
+    "ENFORCE_AUTH": "false",
+    "LIMIT_MODE": "log",
+    "LIMIT_NEW_WORK_USD": "TO BE DECIDED",
+    "LIMIT_HARD_USD": "TO BE DECIDED",
+    "LIMIT_NO_LOGIN_USD": "TO BE DECIDED",
+    "LIMIT_UNCHECKED_USD": "TO BE DECIDED"
   },
   "durable_objects": {
     "bindings": [{ "name": "SPEND", "class_name": "SpendCounter" }]

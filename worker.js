@@ -150,7 +150,18 @@ async function verifyToken(request, env) {
   return { ok: true, sub: payload.sub, alg: header_.alg };
 }
 
+// Daily AI spend limit. One small counter object per learner per day; its name
+// is a one-way hash, so the raw user id is never stored. LIMIT_MODE is "log"
+// (count and report, block nobody), "enforce", or anything else for off. If
+// anything here fails or is slow, the AI call goes ahead and the log says so.
+const LIMIT_TIMEOUT_MS = 300; // PROPOSAL
 const LIMIT_KEEP_MS = 48 * 60 * 60 * 1000; // PROPOSAL: a counter deletes itself after this
+// Work a learner starts afresh. Everything else belongs to a lesson already
+// under way, and is stopped only by the higher hard cap.
+const NEW_WORK_INTENTS = new Set([
+  "student_and_needs", "chat_reply", "dictionary", "thesaurus", "heard_explain",
+  "australia_ask", "diary_feedback", "diary_resources", "vocab_review",
+]);
 
 export class SpendCounter extends DurableObject {
   constructor(ctx, env) {
@@ -179,6 +190,47 @@ export class SpendCounter extends DurableObject {
   async alarm() { await this.ctx.storage.deleteAll(); }
 }
 
+function capOf(value) {
+  const n = Number(value);
+  return value && Number.isFinite(n) && n > 0 ? n : null; // not a number yet = no cap
+}
+
+async function openLimit(env, verification, intent, reserve) {
+  const mode = env.LIMIT_MODE;
+  if (mode !== "log" && mode !== "enforce") return null;
+  // A learner whose token cannot be checked because of a fault on our side is
+  // not treated like a caller with no login.
+  const kind = verification.ok ? "learner"
+    : ["jwks_unavailable", "config_missing"].includes(verification.reason) ? "unchecked" : "no_login";
+  const newWorkCap = kind === "learner" && NEW_WORK_INTENTS.has(intent) ? capOf(env.LIMIT_NEW_WORK_USD) : null;
+  const hardCap = capOf(kind === "learner" ? env.LIMIT_HARD_USD : kind === "unchecked" ? env.LIMIT_UNCHECKED_USD : env.LIMIT_NO_LOGIN_USD);
+  const limit = { kind, id: crypto.randomUUID(), stub: null, blocked: false };
+  let timer;
+  try {
+    const day = new Intl.DateTimeFormat("en-CA", { timeZone: "Australia/Sydney" }).format(new Date());
+    const who = new TextEncoder().encode(`${day}|${kind}|${verification.ok ? verification.sub : ""}`);
+    const hash = [...new Uint8Array(await crypto.subtle.digest("SHA-256", who))].map((b) => b.toString(16).padStart(2, "0")).join("");
+    limit.stub = env.SPEND.get(env.SPEND.idFromName(hash));
+    const asked = limit.stub.begin({ id: limit.id, reserve, newWorkCap, hardCap, enforce: mode === "enforce" });
+    asked.catch(() => {}); // a late failure after the timeout is already handled
+    const seen = await Promise.race([
+      asked,
+      new Promise((_, no) => { timer = setTimeout(() => no(new Error("limit_timeout")), LIMIT_TIMEOUT_MS); }),
+    ]);
+    limit.blocked = mode === "enforce" && !!seen.over;
+    console.log(JSON.stringify({ type: "limit_check", mode, kind, intent, used_usd: parseFloat(seen.used.toFixed(6)), over: seen.over, blocked: limit.blocked }));
+  } catch (e) {
+    console.log(JSON.stringify({ type: "limit_check", mode, kind, intent, failed: String((e && e.message) || e), blocked: false }));
+  } finally { clearTimeout(timer); }
+  return limit;
+}
+
+async function closeLimit(limit, usd) {
+  if (!limit || !limit.stub) return;
+  try { await limit.stub.finish({ id: limit.id, usd }); }
+  catch (e) { console.log(JSON.stringify({ type: "limit_finish_failed", kind: limit.kind, error: String((e && e.message) || e) })); }
+}
+
 function reply(status, body, headers) {
   if (body === undefined) return new Response(null, { status, headers });
   return new Response(JSON.stringify(body), {
@@ -188,7 +240,7 @@ function reply(status, body, headers) {
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const origin = request.headers.get("Origin");
     if (!isAllowedOrigin(origin)) {
       // No CORS headers on a rejected origin — nothing to echo back, and
@@ -255,6 +307,13 @@ export default {
     const MAX_TOKENS_DEFAULT = 8000;
     const MAX_TOKENS_BY_INTENT = { blueprint: 16000, blueprint_retry: 16000 };
     const maxTokens = MAX_TOKENS_BY_INTENT[intent] || MAX_TOKENS_DEFAULT;
+    // Reserve the most this call could cost (2 characters per token is a
+    // cautious guess), then swap in the real cost below.
+    const reserve = ((prompt.length / 2) * 3.00 + maxTokens * 15.00) / 1_000_000;
+    const limit = await openLimit(env, verification, intent, reserve);
+    if (limit && limit.blocked) {
+      return reply(429, { error: { type: "daily_limit", message: "Daily AI limit reached." } }, headers);
+    }
     try {
       const upstream = await fetch("https://api.anthropic.com/v1/messages", {
         method: "POST",
@@ -286,8 +345,10 @@ export default {
         cache_write: _u.cache_creation_input_tokens || 0,
         cost_usd: parseFloat(_totalCost.toFixed(6)),
       }));
+      ctx.waitUntil(closeLimit(limit, _totalCost));
       return reply(upstream.status, data, headers);
     } catch (err) {
+      ctx.waitUntil(closeLimit(limit, 0));
       console.error("[ask-leo-proxy] upstream call failed:", { intent, error: err && err.message });
       return reply(502, { error: { type: "upstream_error", message: "Could not reach the AI service." } }, headers);
     }
