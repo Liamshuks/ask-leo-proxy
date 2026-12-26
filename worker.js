@@ -1,3 +1,5 @@
+import { DurableObject } from "cloudflare:workers";
+
 // B1 (owner-approved 2026-12-10): only these origins may call this worker.
 // A request from anywhere else never reaches the Anthropic call below.
 // - the production site
@@ -146,6 +148,35 @@ async function verifyToken(request, env) {
   if (typeof payload.sub !== "string" || !payload.sub) return { ok: false, reason: "missing_sub", alg: header_.alg };
 
   return { ok: true, sub: payload.sub, alg: header_.alg };
+}
+
+const LIMIT_KEEP_MS = 48 * 60 * 60 * 1000; // PROPOSAL: a counter deletes itself after this
+
+export class SpendCounter extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env);
+    ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS calls (id TEXT PRIMARY KEY, usd REAL NOT NULL)");
+  }
+  // Checks and reserves in one step, so parallel calls cannot slip past a cap.
+  async begin({ id, reserve, newWorkCap, hardCap, enforce }) {
+    const sql = this.ctx.storage.sql;
+    const used = sql.exec("SELECT COALESCE(SUM(usd), 0) AS t FROM calls").one().t;
+    const over = hardCap !== null && used + reserve > hardCap ? "hard"
+      : newWorkCap !== null && used >= newWorkCap ? "new_work" : null;
+    if (over && enforce) return { used, over };
+    sql.exec("INSERT OR REPLACE INTO calls VALUES (?, ?)", id, reserve);
+    await this.keepAlarm();
+    return { used, over };
+  }
+  // Replaces the reservation with the real cost.
+  async finish({ id, usd }) {
+    this.ctx.storage.sql.exec("INSERT OR REPLACE INTO calls VALUES (?, ?)", id, usd);
+    await this.keepAlarm();
+  }
+  async keepAlarm() {
+    if ((await this.ctx.storage.getAlarm()) === null) await this.ctx.storage.setAlarm(Date.now() + LIMIT_KEEP_MS);
+  }
+  async alarm() { await this.ctx.storage.deleteAll(); }
 }
 
 function reply(status, body, headers) {

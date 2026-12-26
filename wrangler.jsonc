@@ -6,5 +6,11 @@
   "vars": {
     "SUPABASE_URL": "https://cthinyrynytjdnvgquxp.supabase.co",
     "ENFORCE_AUTH": "false"
+  },
+  "durable_objects": {
+    "bindings": [{ "name": "SPEND", "class_name": "SpendCounter" }]
+  },
+  "exports": {
+    "SpendCounter": { "type": "durable-object", "storage": "sqlite" }
   }
 }
