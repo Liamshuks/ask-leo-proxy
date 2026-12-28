@@ -326,6 +326,8 @@ export default {
           model: "claude-sonnet-5",
           max_tokens: maxTokens,
           messages: [{ role: "user", content: prompt }],
+          // The closing summary must reach a phone before the browser gives up.
+          ...(intent === "lesson_summary" ? { output_config: { effort: "low" } } : {}),
         }),
       });
       const data = await upstream.json();
